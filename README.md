@@ -4,7 +4,7 @@
 
 It does not use controller input, D-pad macros, or custom firmware. It drives Ryujinx's mouse-as-touchscreen, captures the screen, reads the drawn canvas back from the screenshot, and keeps drawing and erasing until the canvas matches the input image.
 
-The output is strictly monochrome: each pixel is either ink or blank. There are no colors, grays, or anti-aliasing on the canvas.
+The output is strictly monochrome: each pixel is either ink or blank. There are no actual gray pixels on the canvas. To keep color and grayscale images readable, the script converts them to perceptual lightness and dithers them into ink-density patterns, so different colors, shadows, and midtones remain separated as different black/white textures. Pure black-and-white images skip dithering and stay pixel-exact.
 
 ![calibration.png](calibration.png)
 
@@ -12,14 +12,14 @@ The output is strictly monochrome: each pixel is either ink or blank. There are 
 
 | File | Purpose |
 | --- | --- |
-| `dibujar_splatoon.py` | Main program. Contains image conversion, Windows and Linux/X11 backends, canvas detection, stroke planner, screen readback, and correction loop. |
+| `dibujar_splatoon.py` | Main program. Contains perceptual image conversion and dithering, Windows and Linux/X11 backends, canvas detection, stroke planner, screen readback, and correction loop. |
 | `requirements.txt` | Python dependencies with platform markers (`mss` and `pywin32` on Windows, `python-xlib` on Linux) plus notes for Linux system packages. |
-| `calibration.png` | 320x120 1-bit calibration and smoke-test pattern. It is a sample input for checking that the setup and geometry work; the script does not load it automatically. |
+| `calibration.png` | 320x120 1-bit calibration and smoke-test pattern. It is a sample input for checking that the setup and geometry work; the script does not load it automatically. Because it is pure black/white, dithering leaves it unchanged. |
 | `.gitignore` | Ignores Python bytecode, virtual environments, and `canvas_readback.png`. |
 
 ## How it works
 
-1. **Image to 1-bit mask.** The input image is converted to a 120x320 boolean grid where `True` means ink. Colors/alpha are flattened over white, the image is converted to grayscale, and pixels darker than the threshold (128 by default) become ink. `--invert` flips which side of the threshold is ink. Images that are not 320x120 are resized with Lanczos scaling.
+1. **Image to 1-bit mask.** The input image is flattened over white, resized to 320x120 with Lanczos scaling if needed, converted from sRGB to perceptual lightness (CIE L*), lightly sharpened, and dithered to a 120x320 boolean grid where `True` means ink. Dark and light source areas stay solid ink/blank, while midtones and colors become black/white pixel patterns whose ink density follows lightness. Pure black-and-white images bypass dithering and keep their exact pixels. The default method is Floyd–Steinberg; see [Image conversion and dithering](#image-conversion-and-dithering).
 2. **Window and canvas detection.** The script finds the Ryujinx window, brings it to the foreground, and takes a screenshot. It locates the white post canvas inside the capture and computes small scale and offset corrections against the calibrated 1920x1080 reference layout.
 3. **Stroke planning.** Each row is split into horizontal runs of consecutive ink cells. A single-cell run becomes a mouse click (tap); a run of two or more cells becomes a press-drag-release stroke from the first cell to the last. Only the small 1-cell pen and small 1-cell eraser are used.
 4. **Drawing.** The script presses the in-game Clear button, selects the small eraser, taps a blank cell so the touch cursor ring sits at a known point, and confirms the canvas is blank. It then erases extra ink and draws missing ink using the small eraser and pen.
@@ -101,6 +101,8 @@ Make sure you launch the script from an X11 session, not a Wayland session.
    python dibujar_splatoon.py calibration.png --preview
    ```
 
+   To save the processed 1-bit image as a PNG for inspection before drawing, add `--save-mask mask_preview.png`.
+
 5. Draw it:
 
    ```bash
@@ -136,8 +138,10 @@ python dibujar_splatoon.py [options] [image]
 | Option | Default | Description |
 | --- | --- | --- |
 | `--invert` | off | Treat light pixels as ink instead of dark pixels. |
-| `--threshold N` | `128` | Grayscale threshold from 0 to 255. Darker pixels are ink; with `--invert`, lighter pixels are ink. |
-| `--preview` | off | Print an 80x30 ASCII preview of the mask (4x4 pixel blocks) and exit without opening Ryujinx. Requires an image. |
+| `--threshold N` | `128` | Grayscale threshold from 0 to 255. In `--dither none`, pixels darker than this are ink. In dither modes it sets the midpoint of the tone curve: higher values put more ink on the canvas, lower values leave it lighter. With `--invert`, lighter pixels are ink. |
+| `--dither MODE` | `floyd` | How color/grayscale tones are converted to 1-bit ink: `floyd` (best fidelity, default), `atkinson` (cleaner and fewer strokes), `bayer` (ordered crosshatch pattern), or `none` (plain hard threshold with no dithering). Ignored for pure black/white images, which always stay exact. |
+| `--preview` | off | Print an 80x30 ASCII density preview of the final 1-bit mask (after dithering, 4x4 pixel blocks, denser symbols mean more ink) and exit without opening Ryujinx. Requires an image. |
+| `--save-mask PATH` | off | Save the processed 320x120 1-bit mask as a PNG (black ink on white) and exit without opening Ryujinx. Requires an image; can be combined with `--preview`. |
 | `--no-draw` | off | Read the current canvas and print how many missing/extra strokes would be needed plus an estimated drawing time, without sending clicks or strokes. It still focuses Ryujinx and captures the screen. |
 | `--verify-only` | off | Read the current canvas and compare it with the image. Exits `0` if they match and `1` if they do not. Does not draw. |
 | `--diagnose` | off | Print detected window geometry, canvas position/scale, cursor ring, selected tool's yellow outline, current ink cell count, and the difference from the image. Does not draw. |
@@ -165,8 +169,20 @@ The `--title` regex is case-insensitive. On Windows, a visible matching window w
 # Show the mask as ASCII; does not open Ryujinx
 python dibujar_splatoon.py my-post.png --preview
 
-# Invert a white-on-black image and use a custom threshold
+# Save the processed 1-bit image locally without touching Ryujinx
+python dibujar_splatoon.py my-post.png --save-mask mask_preview.png
+
+# Invert a white-on-black image and use a custom tone midpoint
 python dibujar_splatoon.py my-post.png --invert --threshold 110
+
+# Cleaner dithering with fewer strokes
+python dibujar_splatoon.py my-post.png --dither atkinson
+
+# Ordered crosshatch pattern
+python dibujar_splatoon.py my-post.png --dither bayer
+
+# Exact old hard threshold, without dithering
+python dibujar_splatoon.py my-post.png --dither none --threshold 128
 
 # Draw without asking for confirmation
 python dibujar_splatoon.py my-post.png --yes
@@ -195,7 +211,7 @@ python dibujar_splatoon.py my-post.png --title "Ryujinx.*Splatoon 3"
 - a diagonal line from the top-left corner to the bottom edge around column 119;
 - a solid 40x20 black rectangle at columns 140-179 and rows 50-69.
 
-It contains 1,794 ink cells and 375 horizontal runs. Because of that structure it exercises the awkward parts of the printer at once: canvas edges and corners, the partly covered bottom rows 118 and 119, single-cell taps along the diagonal, and long horizontal drags along the border and the filled rectangle.
+It contains 1,794 ink cells and 375 horizontal runs. Because it is pure black-and-white it bypasses dithering and stays pixel-exact. Its structure exercises the awkward parts of the printer at once: canvas edges and corners, the partly covered bottom rows 118 and 119, single-cell taps along the diagonal, and long horizontal drags along the border and the filled rectangle.
 
 It is a normal input file, not a file the script reads on its own. To use it:
 
@@ -212,14 +228,68 @@ python dibujar_splatoon.py calibration.png --verify-only
 
 If `calibration.png` draws and verifies cleanly, the window, canvas detection, pen, eraser, readback, and correction loop are working together. If a first Linux/X11 run fails, see the Linux notes and troubleshooting below; small geometry or tool-outline tolerances may need retuning.
 
-## Image format details
+## Image conversion and dithering
 
-- **Dimensions:** 320x120 is the native post canvas. Other sizes are resized to 320x120 with a warning.
-- **Ink meaning:** dark pixels (`gray < threshold`) are ink. `--invert` makes light pixels (`gray >= threshold`) ink.
-- **Transparency:** RGBA/LA/palette images are composited over a white background before grayscale conversion.
-- **Animated images:** only the first frame is used.
-- **Color:** the source may be colored, but it is reduced to a 1-bit black-ink mask. There is no way to reproduce colors or grayscale on the canvas with this printer.
-- **Row order and strokes:** rows are processed top to bottom. Within a row, each contiguous ink run is one stroke, which is why long horizontal runs are much faster than isolated pixels.
+### Input handling
+
+- **Formats:** PNG is the intended input format; any image Pillow can open is accepted. Animated images use only the first frame.
+- **Dimensions:** 320x120 is the native post canvas. Other sizes are resized to 320x120 with Lanczos scaling and a warning; the full image is stretched to fit, not cropped or padded.
+- **Transparency:** RGBA, LA, and palette images are composited over a white background before conversion.
+- **Pure black-and-white images:** if every pixel is already pure black or pure white, dithering is skipped entirely. Line art and `calibration.png` therefore stay pixel-exact in every dither mode. `--invert` swaps black and white, and `--threshold` acts as the original hard threshold on these images.
+- **Row order and strokes:** rows are processed top to bottom. Within a row, each contiguous ink run is one stroke, so long horizontal runs are much faster to draw than isolated dither pixels.
+
+### Perceptual lightness and color separation
+
+Thresholding raw RGB or raw grayscale directly makes saturated colors collapse badly: for example, bright red, dark red, and black can all fall below 128 and merge into one solid black area. The new pipeline avoids that:
+
+1. Convert sRGB channels to linear light, apply Rec.709 luminance weights (`0.2126 R + 0.7152 G + 0.0722 B`), and encode the result as CIE L* perceptual lightness (`0..1`).
+2. Apply a mild unsharp mask to the lightness (`radius 1.0 px`, `60%`, `threshold 2` on an 8-bit scale) so outlines, eyes, and small details stay crisp before dithering.
+3. Map lightness to an ink/blank tone: very dark source pixels (`L* < 0.06`) stay solid ink, very bright source pixels (`L* > 0.94`) stay solid blank, and intermediate tones become dither probabilities.
+4. Dither the tone into black ink and white blank pixels.
+
+This separates colors by perceived brightness rather than raw channel values: in a red illustration, the bright red hair becomes a lighter ink pattern than the dark red background, white skin stays mostly clear, and black outlines stay solid. The canvas is still 1-bit, so hue itself cannot be reproduced; different colors are represented by different ink densities and textures.
+
+The tone-mapping and sharpening constants live at the top of the image section in `dibujar_splatoon.py`:
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `UMBRAL_NEGRO_LSTAR` | `0.06` | Source pixels darker than this L* become solid ink. |
+| `UMBRAL_BLANCO_LSTAR` | `0.94` | Source pixels brighter than this L* become solid blank. |
+| `ENFOQUE_RADIO` | `1.0` | Unsharp-mask radius in pixels. |
+| `ENFOQUE_PORCENTAJE` | `60` | Unsharp-mask strength in percent. |
+| `ENFOQUE_UMBRAL` | `2` | Minimum 8-bit difference the unsharp mask will sharpen. |
+| `BAYER_8` | 8x8 matrix | Ordered Bayer threshold matrix (`0..63`) for `--dither bayer`. |
+
+### Tone curve, `--threshold`, and `--invert`
+
+In dither modes, `--threshold N` is converted to its perceptual lightness `t = L*(gray N)` and becomes the midpoint of the tone curve:
+
+- source lightness below `t` maps into the ink half (`0..0.5`);
+- source lightness above `t` maps into the blank half (`0.5..1`);
+- default `128` places the midpoint near the middle of the perceptual range;
+- higher thresholds produce more ink (darker overall), lower thresholds produce less ink (lighter overall);
+- `--invert` flips the final tone (`1 - tone`), so light pixels become ink and dark pixels become blank.
+
+`--dither none` bypasses all of this and keeps the original behavior: Pillow grayscale `L`, `gray < threshold` for ink, or `gray >= threshold` when `--invert` is set.
+
+### Dithering methods
+
+| `--dither` | Method | Characteristics | Best for |
+| --- | --- | --- | --- |
+| `floyd` (default) | Serpentine Floyd–Steinberg error diffusion (`7/16`, `3/16`, `5/16`, `1/16`; error clamped to `0..1`) | Smoothest tonal transitions, finest detail, organic patterns; highest stroke count | Color illustrations and photos where fidelity matters most |
+| `atkinson` | Atkinson error diffusion (`1/8` to six neighbours; 25% of the error is discarded) | Cleaner, lighter, more contrast, fewer runs and strokes | Crisp anime/flat-color art, or faster prints |
+| `bayer` | Ordered 8x8 Bayer threshold matrix | Regular crosshatch/stipple pattern, no error diffusion | A uniform retro/ordered-dither look |
+| `none` | Plain hard threshold on grayscale | No gray simulation; original behavior; fewest strokes | Already 1-bit line art or maximum speed |
+
+### Effect on stroke count and print time
+
+Dithering breaks flat gray and color regions into alternating ink/blank pixels, which creates far more horizontal runs than binary line art:
+
+- `calibration.png` is pure black/white, so it remains 1,794 ink cells and 375 runs in every dither mode.
+- A 998x472 color illustration resized to 320x120 gave about **9,685 runs** with default `floyd` (roughly 40 minutes at about 0.25 s per stroke, plus captures and corrections), or about **6,405 runs** with `atkinson` (roughly 27 minutes).
+- The same image with `--dither none` needed only 429 runs, but most of the red artwork collapsed into a solid black blob — that was the original problem.
+
+Use `--no-draw` against a live canvas or `--save-mask mask_preview.png` locally to inspect the result and stroke count before committing to a long print. `--dither atkinson` is the usual compromise when dithering is wanted with fewer strokes; `--dither bayer` produces the ordered pattern seen in classic 1-bit conversions.
 
 ## Geometry and calibration constants
 
@@ -305,7 +375,7 @@ Before drawing (unless `--no-clear` is given), it presses Clear, selects the sma
 
 On the tested Windows setup (Ryujinx 1.1.9, Splatoon 3 v12.0.1, 30 FPS), each stroke takes roughly 0.25 seconds. As a reference point, a 620-run post was drawn and verified in about 2.5 minutes with zero corrections.
 
-The exact time depends on the number of horizontal runs, game speed, and correction rounds. `calibration.png` has 375 runs, so expect roughly a minute and a half plus capture overhead. `--slow` uses longer delays and takes longer.
+The exact time depends on the number of horizontal runs, game speed, and correction rounds. `calibration.png` has 375 runs, so expect roughly a minute and a half plus capture overhead. Dithered color or photo inputs have many more runs; see [Effect on stroke count and print time](#effect-on-stroke-count-and-print-time). `--slow` uses longer delays and takes longer.
 
 ## Troubleshooting
 
@@ -323,12 +393,16 @@ The exact time depends on the number of horizontal runs, game speed, and correct
 | `The mouse moved while drawing` | The physical mouse or another program moved the pointer. Do not touch the mouse while the script runs. |
 | `Out of rounds: missing ... extra ...` | Some cells still differ after the round limit. Try `--slow`, a larger `--rounds`, or inspect with `--diagnose --save-canvas canvas_readback.png`. |
 | Drawing is offset by a cell or two | The window/canvas moved or the layout is slightly different. Check `--diagnose` geometry output and compare with the reference constants. |
+| Colored or dark image turns into a mostly black blob | That is what plain hard thresholding does to saturated/dark colors. Keep the default `--dither floyd` (or try `atkinson`), and use `--save-mask mask_preview.png` to check the conversion locally. `--dither none` is the old threshold behavior. |
+| `--threshold` seems to have less effect in dither modes | In dither modes it shifts the tone-curve midpoint rather than doing a hard cutoff. Use `--dither none` if you want a strict `gray < threshold` cutoff. |
+| Dithering will take many strokes / a long time | Expected: gray simulation breaks flat areas into many runs. Run `--no-draw` to see the exact estimate, try `--dither atkinson` for roughly a third fewer runs, or use `--dither none`/`bayer` as needed. |
 | Game runs slowly or strokes miss pixels | Use `--slow` to increase mouse timing delays, and check that the emulator is not dropping below its target frame rate. |
 
 ## Limitations
 
 - Only Windows and Linux/X11 are supported. macOS and Wayland are not supported.
 - Calibrated for Splatoon 3 v12.0.1 in Ryujinx 1.1.9 on a maximized 1920x1080 layout. Major UI/resolution changes require retuning the constants.
-- The image is reduced to 1-bit monochrome; colors and smooth grayscale shading cannot be reproduced.
+- The canvas is 1-bit monochrome. Grays and colors are simulated with black/white dither patterns; actual gray pixels and hue cannot be drawn.
+- Dithering a color or photo input creates thousands of runs and can take tens of minutes to draw, compared with binary line art.
 - The Ryujinx window must remain visible, unobstructed, and focused for the entire run.
 - Linux/X11 support is untested on real Linux hardware and may need small timing or geometry adjustments on first use.

@@ -5,7 +5,9 @@ Draw a 320x120 image (1-bit, black ink) in the Splatoon 3 post editor
 running on Ryujinx (Windows or Linux/X11).
 
 How it works
-  1. Converts the image to a 320x120 mask (ink = dark pixels).
+  1. Converts the image to a 320x120 perceptual lightness map and dithers it
+     to a 1-bit ink/blank mask so colors and grays keep their shading.
+     Pure black-and-white images bypass dithering and stay exact.
   2. Finds the white canvas in the screen capture and calibrates the
      mouse -> touch -> pixel mapping.
   3. Draws only what is missing with the small pen, row by row, as horizontal
@@ -27,7 +29,8 @@ Requirements
 
 Quick usage
   python dibujar_splatoon.py my-post.png
-  python dibujar_splatoon.py my-post.png --preview
+  python dibujar_splatoon.py my-post.png --dither atkinson
+  python dibujar_splatoon.py my-post.png --preview --save-mask mask_preview.png
   python dibujar_splatoon.py my-post.png --diagnose
   python dibujar_splatoon.py my-post.png --verify-only --save-canvas canvas_readback.png
 """
@@ -41,7 +44,7 @@ import time
 from collections import deque
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ES_WINDOWS = sys.platform.startswith("win")
 ES_LINUX = sys.platform.startswith("linux")
@@ -116,10 +119,167 @@ class Interrumpido(Exception):
 
 
 # --------------------------------------------------------------------------------------
-# Image
+# Image: perceptual tone mapping and 1-bit dithering
 # --------------------------------------------------------------------------------------
-def cargar_objetivo(ruta, umbral=128, invertir=False):
-    """Return a boolean mask (120, 320): True = black ink."""
+# Source pixels darker/brighter than these L* values stay solid ink/blank.
+UMBRAL_NEGRO_LSTAR = 0.06
+UMBRAL_BLANCO_LSTAR = 0.94
+# Mild unsharp mask on lightness to keep outlines crisp before dithering.
+ENFOQUE_RADIO = 1.0
+ENFOQUE_PORCENTAJE = 60
+ENFOQUE_UMBRAL = 2
+# Ordered Bayer 8x8 threshold matrix (0..63).
+BAYER_8 = np.array([
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+], dtype=np.float64)
+METODOS_DITHER = ("floyd", "atkinson", "bayer", "none")
+
+
+def _srgb_a_lineal(c):
+    """Convert sRGB values in 0..1 to linear light."""
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def _lineal_a_lstar(y):
+    """Convert linear luminance 0..1 to CIE L* lightness 0..1."""
+    f = np.where(y > 0.008856, np.cbrt(y), 7.787 * y + 16.0 / 116.0)
+    return np.clip((116.0 * f - 16.0) / 100.0, 0.0, 1.0)
+
+
+def _lstar_srgb(rgb):
+    """Perceptual lightness (L*, 0..1) of an sRGB float image (0..1)."""
+    lin = _srgb_a_lineal(rgb)
+    y = lin[..., 0] * 0.2126 + lin[..., 1] * 0.7152 + lin[..., 2] * 0.0722
+    return _lineal_a_lstar(y)
+
+
+def _lstar_gris(nivel):
+    """Perceptual lightness (L*, 0..1) of a grayscale level 0..255."""
+    g = float(np.clip(nivel, 0, 255)) / 255.0
+    return float(_lineal_a_lstar(_srgb_a_lineal(np.float64(g))))
+
+
+def _enfocar_lstar(lstar):
+    """Apply a mild unsharp mask to lightness before dithering."""
+    im = Image.fromarray(np.clip(lstar * 255.0, 0, 255).astype(np.uint8), "L")
+    im = im.filter(ImageFilter.UnsharpMask(
+        radius=ENFOQUE_RADIO, percent=ENFOQUE_PORCENTAJE, threshold=ENFOQUE_UMBRAL))
+    return np.asarray(im, dtype=np.float64) / 255.0
+
+
+def _tono_desde_lstar(lstar_crudo, lstar_enfocado, umbral=128, invertir=False):
+    """Map lightness 0..1 to a blank-white probability 0..1 (0 = solid ink)."""
+    t = _lstar_gris(umbral)
+    if t <= 0.0:
+        tono = np.ones_like(lstar_enfocado)
+    elif t >= 1.0:
+        tono = np.where(lstar_crudo > UMBRAL_BLANCO_LSTAR, 1.0, 0.0)
+    else:
+        tono = np.empty_like(lstar_enfocado)
+        oscuro = lstar_enfocado < t
+        tono[oscuro] = 0.5 * lstar_enfocado[oscuro] / t
+        claro = ~oscuro
+        tono[claro] = 0.5 + 0.5 * (lstar_enfocado[claro] - t) / (1.0 - t)
+        tono = np.clip(tono, 0.0, 1.0)
+        # Keep source black/white areas solid so outlines and flat whites stay clean.
+        tono = np.where(lstar_crudo < UMBRAL_NEGRO_LSTAR, 0.0,
+                        np.where(lstar_crudo > UMBRAL_BLANCO_LSTAR, 1.0, tono))
+    if invertir:
+        tono = 1.0 - tono
+    return tono
+
+
+def _dither_floyd(tono):
+    """Serpentine Floyd-Steinberg error diffusion. Returns True = ink."""
+    h, w = tono.shape
+    buf = np.array(tono, dtype=np.float64, copy=True)
+    tinta = np.zeros((h, w), dtype=bool)
+    for y in range(h):
+        izquierda_a_derecha = (y % 2 == 0)
+        xs = range(w) if izquierda_a_derecha else range(w - 1, -1, -1)
+        d = 1 if izquierda_a_derecha else -1
+        for x in xs:
+            v = buf[y, x]
+            if v < 0.0:
+                v = 0.0
+            elif v > 1.0:
+                v = 1.0
+            blanco = v >= 0.5
+            tinta[y, x] = not blanco
+            err = v - (1.0 if blanco else 0.0)
+            xd = x + d
+            if 0 <= xd < w:
+                buf[y, xd] += err * 7.0 / 16.0
+            if y + 1 < h:
+                if 0 <= x - d < w:
+                    buf[y + 1, x - d] += err * 3.0 / 16.0
+                buf[y + 1, x] += err * 5.0 / 16.0
+                if 0 <= xd < w:
+                    buf[y + 1, xd] += err * 1.0 / 16.0
+    return tinta
+
+
+def _dither_atkinson(tono):
+    """Atkinson error diffusion (ignores 25% of the error). True = ink."""
+    h, w = tono.shape
+    buf = np.array(tono, dtype=np.float64, copy=True)
+    tinta = np.zeros((h, w), dtype=bool)
+    for y in range(h):
+        for x in range(w):
+            v = buf[y, x]
+            if v < 0.0:
+                v = 0.0
+            elif v > 1.0:
+                v = 1.0
+            blanco = v >= 0.5
+            tinta[y, x] = not blanco
+            err = (v - (1.0 if blanco else 0.0)) / 8.0
+            for dy, dx in ((0, 1), (0, 2), (1, -1), (1, 0), (1, 1), (2, 0)):
+                yy, xx = y + dy, x + dx
+                if 0 <= yy < h and 0 <= xx < w:
+                    buf[yy, xx] += err
+    return tinta
+
+
+def _dither_bayer(tono):
+    """Ordered 8x8 Bayer dithering. Returns True = ink."""
+    h, w = tono.shape
+    matriz = (BAYER_8 + 0.5) / 64.0
+    umbrales = np.tile(matriz, (h // 8 + 1, w // 8 + 1))[:h, :w]
+    return tono < umbrales
+
+
+def _aplicar_dither(tono, metodo):
+    if metodo == "floyd":
+        return _dither_floyd(tono)
+    if metodo == "atkinson":
+        return _dither_atkinson(tono)
+    if metodo == "bayer":
+        return _dither_bayer(tono)
+    raise ValueError("Unknown dithering method: %s" % metodo)
+
+
+def _es_binaria(gris):
+    """True when every grayscale pixel is already pure black or pure white."""
+    return bool(np.all((gris <= 0.5) | (gris >= 254.5)))
+
+
+def cargar_objetivo(ruta, umbral=128, invertir=False, dither="floyd"):
+    """Return a boolean mask (120, 320): True = black ink.
+
+    dither="none" keeps the original hard threshold. The other methods convert
+    the image to perceptual lightness (CIE L*) and dither it to 1-bit,
+    simulating grays through ink density while preserving solid line art.
+    """
+    if dither not in METODOS_DITHER:
+        raise ValueError("Unknown dithering method: %s" % dither)
     im = Image.open(ruta)
     if getattr(im, "is_animated", False):
         im.seek(0)
@@ -134,9 +294,15 @@ def cargar_objetivo(ruta, umbral=128, invertir=False):
             im.size[0], im.size[1], LIENZO_W, LIENZO_H))
         im = im.resize((LIENZO_W, LIENZO_H), Image.LANCZOS)
     gris = np.asarray(im.convert("L"), dtype=np.float64)
-    if invertir:
-        return gris >= float(umbral)
-    return gris < float(umbral)
+    if dither == "none" or _es_binaria(gris):
+        if invertir:
+            return gris >= float(umbral)
+        return gris < float(umbral)
+    rgb = np.asarray(im, dtype=np.float64) / 255.0
+    lstar = _lstar_srgb(rgb)
+    lstar_enfocado = _enfocar_lstar(lstar)
+    tono = _tono_desde_lstar(lstar, lstar_enfocado, umbral, invertir)
+    return _aplicar_dither(tono, dither)
 
 
 def runs_de_fila(fila):
@@ -159,7 +325,8 @@ def contar_runs(mask):
 
 
 def vista_previa_ascii(mask, columnas=80, filas=30):
-    """Rough preview in 4x4 pixel blocks."""
+    """ASCII preview in 4x4 pixel blocks; denser symbols mean more ink."""
+    rampa = " .:-=+*#%@"
     bx = LIENZO_W // columnas
     by = LIENZO_H // filas
     lineas = []
@@ -167,7 +334,8 @@ def vista_previa_ascii(mask, columnas=80, filas=30):
         linea = []
         for cx in range(columnas):
             bloque = mask[ry * by:(ry + 1) * by, cx * bx:(cx + 1) * bx]
-            linea.append("#" if bloque.mean() >= 0.5 else " ")
+            idx = int(round(float(bloque.mean()) * (len(rampa) - 1)))
+            linea.append(rampa[idx])
         lineas.append("".join(linea))
     return "\n".join(lineas)
 
@@ -771,6 +939,12 @@ def guardar_lienzo(cobertura, ruta):
     Image.fromarray(img, mode="L").save(ruta)
 
 
+def guardar_mascara(mask, ruta):
+    """Save a 320x120 1-bit mask (True = black ink) as a PNG."""
+    img = np.where(mask, 0, 255).astype(np.uint8)
+    Image.fromarray(img, mode="L").convert("1", dither=Image.Dither.NONE).save(ruta)
+
+
 # --------------------------------------------------------------------------------------
 # Main program
 # --------------------------------------------------------------------------------------
@@ -779,8 +953,14 @@ def main(argv=None):
         description="Draw a 320x120 (1-bit) image in the Splatoon 3 post editor on Ryujinx.")
     parser.add_argument("image", nargs="?", help="input PNG (320x120; resized if different)")
     parser.add_argument("--invert", action="store_true", help="treat light pixels as ink (inverts the mask)")
-    parser.add_argument("--threshold", type=int, default=128, help="grayscale threshold 0..255 (default 128)")
-    parser.add_argument("--preview", action="store_true", help="show the mask in ASCII and exit")
+    parser.add_argument("--threshold", type=int, default=128,
+                        help="grayscale threshold 0..255; tone-curve midpoint in dither modes (default 128)")
+    parser.add_argument("--dither", choices=METODOS_DITHER, default="floyd",
+                        help="shading method: floyd (default, best fidelity), atkinson (cleaner/fewer strokes), "
+                             "bayer (ordered pattern), none (plain hard threshold)")
+    parser.add_argument("--preview", action="store_true", help="show the final 1-bit mask in ASCII and exit")
+    parser.add_argument("--save-mask", metavar="PATH",
+                        help="save the processed 320x120 1-bit mask as PNG and exit without touching the game")
     parser.add_argument("--no-draw", action="store_true", help="compute the plan and exit without touching the game")
     parser.add_argument("--verify-only", action="store_true", help="only read the canvas and compare it; do not draw")
     parser.add_argument("--diagnose", action="store_true", help="show geometry, tool, cursor ring and differences")
@@ -800,17 +980,25 @@ def main(argv=None):
     objetivo = None
     if args.image:
         try:
-            objetivo = cargar_objetivo(args.image, args.threshold, args.invert)
+            objetivo = cargar_objetivo(args.image, args.threshold, args.invert, args.dither)
         except Exception as ex:
             _safe_print("Could not read the image: %s" % ex)
             return 1
-        _safe_print("Target: %s -> %d ink cells, %d horizontal runs." % (
-            args.image, int(objetivo.sum()), contar_runs(objetivo)))
+        _safe_print("Target: %s -> %d ink cells, %d horizontal runs (dither=%s)." % (
+            args.image, int(objetivo.sum()), contar_runs(objetivo), args.dither))
 
     if args.preview:
         if objetivo is None:
             parser.error("--preview requires an image.")
         _safe_print(vista_previa_ascii(objetivo))
+        if not args.save_mask:
+            return 0
+
+    if args.save_mask:
+        if objetivo is None:
+            parser.error("--save-mask requires an image.")
+        guardar_mascara(objetivo, args.save_mask)
+        _safe_print("Mask saved to %s" % args.save_mask)
         return 0
 
     try:
