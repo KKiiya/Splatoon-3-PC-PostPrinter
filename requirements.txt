@@ -1,0 +1,13 @@
+# Python dependencies for dibujar_splatoon.py (Windows and Linux/X11)
+# Install with: pip install -r requirements.txt
+pillow
+numpy
+mss; sys_platform == "win32"
+pywin32; sys_platform == "win32"
+python-xlib; sys_platform == "linux"
+
+# Linux/X11 system dependencies (not installed through pip):
+#   - X11 session (not Wayland)
+#   - xdotool        (find and activate the Ryujinx window)
+#   - i3-msg         (optional; ships with i3 and is used when available)
+#   On Arch: sudo pacman -S xdotool python-numpy python-pillow python-xlib
